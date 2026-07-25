@@ -1,0 +1,291 @@
+{
+  "name": "02 Reminder Cron",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "22222222-2222-2222-2222-222222222201",
+      "name": "Hourly Cron",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/databases/YOUR_NOTION_ACTIONS_DATABASE_ID/query",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{ \"filter\": { \"and\": [ { \"property\": \"Reminded\", \"checkbox\": { \"equals\": false } }, { \"property\": \"Status\", \"select\": { \"does_not_equal\": \"Done\" } } ] }, \"page_size\": 100 }",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "22222222-2222-2222-2222-222222222202",
+      "name": "Notion Query Stale Tasks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1000,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Unpack Notion query results and filter to tasks older than 48 hours.\n// Notion database query returns { results: [...], has_more, next_cursor }.\nconst response = $input.first().json;\nconst rows = response.results || [];\n\nif (rows.length === 0) {\n  console.log('[reminder-cron] No un-reminded, non-Done tasks found. Exiting.');\n  return [];\n}\n\nconst cutoffMs = Date.now() - 48 * 60 * 60 * 1000;\nconst out = [];\n\nfor (const row of rows) {\n  const props = row.properties || {};\n  const owner = props.Owner?.rich_text?.[0]?.plain_text || '';\n  const task = props.Task?.title?.[0]?.plain_text || props.Name?.title?.[0]?.plain_text || '';\n  const deadline = props.Deadline?.date?.start || null;\n  const meeting = props['Meeting Summary']?.relation?.[0]?.id || props.Meeting?.relation?.[0]?.id || null;\n  const createdMs = new Date(row.created_time).getTime();\n\n  // Skip tasks created less than 48 hours ago.\n  if (!Number.isFinite(createdMs) || createdMs > cutoffMs) {\n    console.log(`[reminder-cron] Skipping task='${task}' — created less than 48h ago.`);\n    continue;\n  }\n\n  // Skip tasks without a meeting relation (orphan rows).\n  if (!meeting) {\n    console.log(`[reminder-cron] Skipping task='${task}' — no Meeting Summary relation.`);\n    continue;\n  }\n\n  out.push({ json: { page_id: row.id, url: row.url, task, owner, deadline, meeting_page_id: meeting } });\n}\n\nif (out.length === 0) {\n  console.log('[reminder-cron] All tasks are either too recent or missing Meeting relation. Nothing to remind.');\n}\nreturn out;"
+      },
+      "id": "22222222-2222-2222-2222-222222222203",
+      "name": "Filter 48h+ Stale Tasks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ \"https://api.notion.com/v1/pages/\" + $json.meeting_page_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "22222222-2222-2222-2222-222222222204",
+      "name": "Fetch Meeting Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine task data with meeting language + title from the parent page.\n// Also look up the owner's email; skip if no email found.\nconst meetingPage = $input.first().json;\nconst props = meetingPage.properties || {};\nconst language = props.Language?.rich_text?.[0]?.plain_text || 'en';\nconst meetingTitle = props.Name?.title?.[0]?.plain_text || props.title?.title?.[0]?.plain_text || 'Meeting';\nconst task = $('Filter 48h+ Stale Tasks').item.json;\n\nconst owners_data = {\n  owners: [\n    { name: 'Sara', email: 'sara@example.com', aliases: ['سارة', 'Sarah'] },\n    { name: 'moamen', email: 'YOUR_EMAIL@example.com', aliases: ['مؤمن', 'maomen', 'momen', \"mo'men\"] },\n    { name: 'Khaled', email: 'khaled@example.com', aliases: ['خالد', 'Khalid'] }\n  ]\n};\nconst norm = (s) => String(s || '').toLowerCase().normalize('NFKC').trim();\nfunction lookupEmail(name) {\n  const target = norm(name);\n  if (!target || target === 'unassigned') return null;\n  for (const owner of owners_data.owners || []) {\n    if (norm(owner.name) === target) return owner.email || null;\n    if ((owner.aliases || []).some(alias => norm(alias) === target)) return owner.email || null;\n  }\n  return null;\n}\nconst email = lookupEmail(task.owner);\nif (!email) {\n  console.log(`[reminder-cron] No email for owner='${task.owner}'. Skipping reminder for task='${task.task}'.`);\n  return [];\n}\nreturn [{ json: { ...task, language, meetingTitle, email } }];"
+      },
+      "id": "22222222-2222-2222-2222-222222222205",
+      "name": "Enrich Task",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst { owner, task, deadline, url, language, meetingTitle } = item;\nfunction esc(s) { return String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }\n\nfunction renderEN() {\n  return {\n    subject: `Reminder: still open from ${esc(meetingTitle)}`,\n    html: `<p>Hi ${esc(owner)},</p><p>This task from <em>${esc(meetingTitle)}</em> is still open after 48 hours:</p><blockquote><strong>${esc(task)}</strong>${deadline ? ` &mdash; due ${esc(deadline)}` : ''}</blockquote><p><a href=\"${esc(url)}\">Open in Notion</a></p>`\n  };\n}\n\nfunction renderAR(dialect) {\n  const isEgyptian = dialect === 'arz';\n  const greeting = isEgyptian ? `أهلا ${esc(owner)},` : `مرحبا ${esc(owner)},`;\n  const intro = isEgyptian ? `المهمة دي من اجتماع ${esc(meetingTitle)} لسه مفتوحة بعد 48 ساعة:` : `لا تزال هذه المهمة من اجتماع ${esc(meetingTitle)} مفتوحة بعد 48 ساعة:`;\n  const link = 'افتح في Notion';\n  const due = deadline ? `${isEgyptian ? 'المعاد' : 'الموعد النهائي'} ${esc(deadline)}` : '';\n  const subject = isEgyptian ? `تذكير: مهمة لسه مفتوحة من ${esc(meetingTitle)}` : `تذكير: مهمة لم تنجز من ${esc(meetingTitle)}`;\n  return {\n    subject,\n    html: `<div dir=\"rtl\" lang=\"ar\"><p>${greeting}</p><p>${intro}</p><blockquote><strong>${esc(task)}</strong>${due ? ` &mdash; ${due}` : ''}</blockquote><p><a href=\"${esc(url)}\">${link}</a></p></div>`\n  };\n}\n\nlet rendered;\nif (language === 'ar') rendered = renderAR('ar');\nelse if (language === 'arz') rendered = renderAR('arz');\nelse rendered = renderEN();\nreturn [{ json: { ...item, ...rendered } }];"
+      },
+      "id": "22222222-2222-2222-2222-222222222206",
+      "name": "Render Reminder Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "22222222-2222-2222-2222-222222222207",
+      "name": "Send Reminder Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail (Meeting Intel Sender)"
+        }
+      },
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ \"https://api.notion.com/v1/pages/\" + $json.page_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{ \"properties\": { \"Reminded\": { \"checkbox\": true } } }",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "22222222-2222-2222-2222-222222222208",
+      "name": "Mark Reminded",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        200,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Hourly Cron": {
+      "main": [
+        [
+          {
+            "node": "Notion Query Stale Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notion Query Stale Tasks": {
+      "main": [
+        [
+          {
+            "node": "Filter 48h+ Stale Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter 48h+ Stale Tasks": {
+      "main": [
+        [
+          {
+            "node": "Fetch Meeting Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Meeting Page": {
+      "main": [
+        [
+          {
+            "node": "Enrich Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrich Task": {
+      "main": [
+        [
+          {
+            "node": "Render Reminder Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render Reminder Email": {
+      "main": [
+        [
+          {
+            "node": "Send Reminder Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reminder Email": {
+      "main": [
+        [
+          {
+            "node": "Mark Reminded",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "id": "02-reminder-cron",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Hourly cron. Queries Notion Meeting Actions for tasks that are not Done, not yet Reminded, and older than 48h. Sends a language-aware reminder email and marks Reminded=true."
+  },
+  "tags": [
+    {
+      "name": "ai-meeting-intelligence"
+    },
+    {
+      "name": "v1"
+    }
+  ]
+}

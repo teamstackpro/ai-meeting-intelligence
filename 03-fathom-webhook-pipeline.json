@@ -1,0 +1,587 @@
+{
+  "name": "03 Fathom Webhook Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "fathom-meeting-ready",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "55555555-5555-5555-5555-555555555501",
+      "name": "Fathom Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1000,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = 'whsec_FATHOM_WEBHOOK_SECRET_REDACTED';\nconst first = $input.first();\nconst rawBody = first.binary?.data?.data\n  ? Buffer.from(first.binary.data.data, 'base64').toString('utf8')\n  : JSON.stringify(first.json.body || first.json);\nconst headers = first.json.headers || {};\nconst getHeader = (name) => headers[name] || headers[name.toLowerCase()] || headers[name.toUpperCase()];\nconst webhookId = getHeader('webhook-id');\nconst webhookTimestamp = getHeader('webhook-timestamp');\nconst webhookSignature = getHeader('webhook-signature');\n\nif (!webhookId || !webhookTimestamp || !webhookSignature) {\n  throw new Error('Missing Fathom webhook signature headers. Use the Fathom webhook delivery, not a plain unsigned POST.');\n}\n\nconst timestamp = parseInt(webhookTimestamp, 10);\nif (!Number.isFinite(timestamp) || Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) {\n  throw new Error('Fathom webhook timestamp is missing, invalid, or older than 5 minutes.');\n}\n\nconst signedContent = `${webhookId}.${webhookTimestamp}.${rawBody}`;\nconst secretBytes = Buffer.from(secret.split('_')[1], 'base64');\nconst expected = crypto.createHmac('sha256', secretBytes).update(signedContent).digest('base64');\nconst signatures = String(webhookSignature).split(' ').map(sig => sig.includes(',') ? sig.split(',')[1] : sig);\nconst ok = signatures.some(sig => {\n  const a = Buffer.from(expected);\n  const b = Buffer.from(sig || '');\n  return a.length === b.length && crypto.timingSafeEqual(a, b);\n});\nif (!ok) throw new Error('Fathom webhook signature verification failed. Confirm the webhook secret matches this endpoint.');\n\nconst payload = JSON.parse(rawBody);\nconst recordingId = payload.recording_id;\nif (!recordingId) throw new Error('Fathom payload is missing recording_id.');\nconst dt = payload.scheduled_start_time || payload.recording_start_time || payload.created_at || new Date().toISOString();\nreturn [{ json: {\n  recording_id: recordingId,\n  meeting_title_hint: payload.meeting_title || payload.title || 'Fathom Meeting',\n  meeting_date: new Date(dt).toISOString().slice(0, 10),\n  share_url: payload.share_url || payload.url || '',\n  fathom_url: payload.url || '',\n  transcript_language: payload.transcript_language || '',\n  transcript_from_payload: payload.transcript || null,\n  default_summary: payload.default_summary || null,\n  fathom_action_items: payload.action_items || [],\n  calendar_invitees: payload.calendar_invitees || [],\n  recorded_by: payload.recorded_by || null\n}}];"
+      },
+      "id": "55555555-5555-5555-5555-555555555502",
+      "name": "Verify Fathom Webhook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ \"https://api.fathom.ai/external/v1/recordings/\" + $json.recording_id + \"/transcript\" }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Api-Key",
+              "value": "FATHOM_API_KEY_REDACTED"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "55555555-5555-5555-5555-555555555503",
+      "name": "Fetch Fathom Transcript",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const meta = $('Verify Fathom Webhook').first().json;\nconst fromApi = Array.isArray($json.transcript) ? $json.transcript : [];\nconst transcript = fromApi.length ? fromApi : (Array.isArray(meta.transcript_from_payload) ? meta.transcript_from_payload : []);\nif (!transcript.length) {\n  throw new Error('No transcript found from Fathom. In Fathom webhook settings, enable transcript, or confirm this recording is accessible from the API key.');\n}\nconst lines = transcript.map(row => {\n  const speaker = row.speaker?.display_name || row.speaker?.matched_calendar_invitee_email || row.speaker_name || 'Speaker';\n  const ts = row.timestamp ? `[${row.timestamp}] ` : '';\n  return `${ts}${speaker}: ${row.text || row.content || ''}`;\n}).filter(line => line.trim() !== 'Speaker:');\nconst participants = [];\nfor (const invitee of meta.calendar_invitees || []) {\n  if (invitee?.name || invitee?.email) participants.push(`${invitee.name || 'Unknown'} <${invitee.email || ''}>`);\n}\nconst fathomActions = (meta.fathom_action_items || []).map(a => {\n  const owner = a.assignee?.name || a.assignee?.email || 'Unassigned';\n  return `Fathom action: ${a.description || ''} (owner: ${owner})`;\n}).filter(Boolean);\nconst header = [\n  `Fathom title: ${meta.meeting_title_hint}`,\n  meta.share_url ? `Fathom share URL: ${meta.share_url}` : '',\n  participants.length ? `Calendar invitees: ${participants.join(', ')}` : '',\n  meta.default_summary?.markdown_formatted ? `Fathom summary:\\n${meta.default_summary.markdown_formatted}` : '',\n  fathomActions.length ? fathomActions.join('\\n') : ''\n].filter(Boolean).join('\\n');\nreturn [{ json: {\n  transcript: `${header}\\n\\nTranscript:\\n${lines.join('\\n')}`,\n  meeting_date: meta.meeting_date,\n  source_language: meta.transcript_language || '',\n  fathom: meta\n}}];"
+      },
+      "id": "55555555-5555-5555-5555-555555555504",
+      "name": "Prepare Fathom Transcript",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer OPENROUTER_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "HTTP-Referer",
+              "value": "http://localhost:5678/meeting-intel"
+            },
+            {
+              "name": "X-Title",
+              "value": "AI Meeting Intelligence"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { model: \"openai/gpt-4o-mini\", messages: [{ role: \"system\", content: \"# Meeting Extraction Prompt - v2\\n\\nYou are a meeting analyst. Extract structured information from meeting transcripts.\\n\\nThe transcript may be English, Modern Standard Arabic, Egyptian colloquial Arabic, or mixed. Detect the dominant language and write all human-readable output in that same language. Do not translate names. Preserve names exactly as spoken or written in the transcript.\\n\\nYou will receive the meeting date in the user message. Use it as the anchor for relative deadline resolution.\\n\\nReturn exactly one valid JSON object. No markdown, no code fences, no commentary.\\n\\nSchema:\\n\\n{\\n  \\\"language\\\": \\\"en\\\" | \\\"ar\\\" | \\\"arz\\\",\\n  \\\"meeting_title\\\": string,\\n  \\\"date\\\": string,\\n  \\\"summary\\\": string,\\n  \\\"decisions\\\": [string],\\n  \\\"open_questions\\\": [string],\\n  \\\"action_items\\\": [\\n    {\\n      \\\"task\\\": string,\\n      \\\"owner\\\": string,\\n      \\\"deadline\\\": string | null\\n    }\\n  ]\\n}\\n\\nRules:\\n\\n- `language`: `en` for English, `ar` for Modern Standard Arabic, `arz` for Egyptian colloquial Arabic. Pick the dominant language if mixed.\\n- `meeting_title`: 4 to 8 words, descriptive, in the transcript language.\\n- `date`: copy the meeting date from the user message in YYYY-MM-DD format.\\n- `summary`: 5 to 8 specific sentences covering context, participants, main topics, blockers or risks, and outcome. Do not repeat action items verbatim.\\n- `decisions`: only explicit decisions agreed by the group. Empty array if none.\\n- `open_questions`: unresolved or deferred questions. Empty array if none.\\n- `action_items`: clear commitments only. One action per item. Empty array if none.\\n- `owner`: person\\u0027s name exactly as spoken/written. If unclear, use \\\"Unassigned\\\".\\n- `deadline`: ISO date when explicitly stated or clearly relative to the meeting date. If no deadline is stated, use null.\\n- Resolve \\\"tomorrow\\\", \\\"by Friday\\\", \\\"next Monday\\\", \\\"end of week\\\", and equivalent Arabic phrases against the meeting date. Treat \\\"end of week\\\" as the upcoming Saturday and \\\"next week\\\" as Monday of the next ISO week.\\n- All strings must be valid JSON strings. Escape quotes. No trailing commas.\\n\" }, { role: \"user\", content: \"Meeting date: \" + $json.meeting_date + \"\\n\\nTranscript:\\n\" + $json.transcript }], response_format: { type: \"json_object\" }, max_tokens: 1600, temperature: 0.1 } }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "81a701fb-4eaa-4675-abbc-bd5dea419b91",
+      "name": "OpenRouter Extract",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse and validate extraction JSON from OpenRouter.\nconst out = [];\nfor (const item of $input.all()) {\n  const raw = item.json?.choices?.[0]?.message?.content;\n  if (!raw) throw new Error('OpenRouter returned no message content. Check the OpenRouter node output and API key.');\n  const cleaned = String(raw).trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();\n  let parsed;\n  try { parsed = JSON.parse(cleaned); }\n  catch (e) {\n    const match = cleaned.match(/\\{[\\s\\S]*\\}/);\n    if (!match) throw new Error('Extraction is not valid JSON: ' + e.message + '\\nRaw: ' + cleaned.slice(0, 800));\n    parsed = JSON.parse(match[0]);\n  }\n  for (const k of ['language', 'meeting_title', 'date', 'summary', 'decisions', 'action_items']) {\n    if (!(k in parsed)) throw new Error('Missing required key in extraction: ' + k);\n  }\n  if (!Array.isArray(parsed.decisions)) parsed.decisions = [];\n  if (!Array.isArray(parsed.open_questions)) parsed.open_questions = [];\n  if (!Array.isArray(parsed.action_items)) parsed.action_items = [];\n  parsed.language = ['en', 'ar', 'arz'].includes(parsed.language) ? parsed.language : 'en';\n  parsed.meeting_title = String(parsed.meeting_title || 'Untitled Meeting').slice(0, 200);\n  parsed.date = String(parsed.date || new Date().toISOString().slice(0, 10));\n  parsed.summary = String(parsed.summary || 'No summary returned.').slice(0, 1900);\n  parsed.decisions = parsed.decisions.map(String).filter(Boolean);\n  parsed.open_questions = parsed.open_questions.map(String).filter(Boolean);\n  parsed.action_items = parsed.action_items.map(a => ({\n    task: String(a?.task || '').trim(),\n    owner: String(a?.owner || 'Unassigned').trim() || 'Unassigned',\n    deadline: a?.deadline || null,\n  })).filter(a => a.task);\n  out.push({ json: { ...item.json, extraction: parsed } });\n}\nreturn out;"
+      },
+      "id": "bb8e262b-eefa-4bea-8b16-643d25af381e",
+      "name": "Parse Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Replace these placeholders with IDs from your own Notion workspace.\nconst notion_summary_database_id = 'YOUR_NOTION_SUMMARY_DATABASE_ID';\nconst notion_summary_data_source_id = 'YOUR_NOTION_SUMMARY_DATA_SOURCE_ID';\nconst notion_actions_database_id = 'YOUR_NOTION_ACTIONS_DATABASE_ID';\nconst notion_actions_data_source_id = 'YOUR_NOTION_ACTIONS_DATA_SOURCE_ID';\nreturn $input.all().map(item => ({\n  json: {\n    ...item.json,\n    notion_summary_database_id,\n    notion_summary_data_source_id,\n    notion_actions_database_id,\n    notion_actions_data_source_id\n  },\n  binary: item.binary\n}));"
+      },
+      "id": "61effac1-7cde-4948-b41d-31d4dfb0d392",
+      "name": "Validate Notion Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/pages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2025-09-03"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { parent: { data_source_id: $json.notion_summary_data_source_id }, properties: { Name: { title: [{ text: { content: $json.extraction.meeting_title } }] }, Date: { date: { start: $json.extraction.date } }, Language: { rich_text: [{ text: { content: $json.extraction.language } }] }, Summary: { rich_text: [{ text: { content: $json.extraction.summary } }] }, Decisions: { rich_text: [{ text: { content: ($json.extraction.decisions || []).map(d => '- ' + d).join('\\\\n') || 'None' } }] }, 'Open Questions': { rich_text: [{ text: { content: ($json.extraction.open_questions || []).map(q => '- ' + q).join('\\\\n') || 'None' } }] } } } }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "4384c6e1-767b-4c48-b14a-bf9e2bcb72f9",
+      "name": "Notion Create Meeting Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Explode action_items into one item per task, attaching the meeting page id and language.\nconst out = [];\nconst cfg = $('Validate Notion Config').first().json;\nconst extraction = $('Parse Extraction').first().json.extraction;\nconst meetingPage = $input.first().json;\nconst meetingPageId = meetingPage.id;\nif (!meetingPageId) throw new Error('Notion meeting page was not created or did not return an id. Check Notion Create Meeting Page output.');\nfor (const a of (extraction.action_items || [])) {\n  out.push({ json: {\n    task: a.task,\n    owner: a.owner || 'Unassigned',\n    deadline: a.deadline || null,\n    meeting_page_id: meetingPageId,\n    language: extraction.language,\n    notion_actions_data_source_id: cfg.notion_actions_data_source_id\n  }});\n}\nif (out.length === 0) {\n  console.log('[meeting-pipeline] No action items extracted; skipping action-row creation and downstream emails. Meeting summary page was created.');\n}\nreturn out;"
+      },
+      "id": "a649f4f0-9b72-4add-8a7c-c4b01f82eb1b",
+      "name": "Explode Action Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/pages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2025-09-03"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { parent: { data_source_id: $json.notion_actions_data_source_id }, properties: { Task: { title: [{ text: { content: $json.task } }] }, Owner: { rich_text: [{ text: { content: $json.owner } }] }, Deadline: { date: $json.deadline ? { start: $json.deadline } : null }, Status: { select: { name: 'Not Started' } }, 'Meeting Summary': { relation: [{ id: $json.meeting_page_id }] }, Reminded: { checkbox: false } } } }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "51e25a19-1941-4758-898e-513201d17b5c",
+      "name": "Notion Create Action Row",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        800,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group action items by owner and look up email from the hardcoded owners table.\nconst all = $('Explode Action Items').all().map(i => i.json);\nif (all.length === 0) return [];\n\nconst owners_data = {\n  owners: [\n    { name: 'Sara', email: 'sara@example.com', aliases: ['\\u0633\\u0627\\u0631\\u0629', 'Sarah'] },\n    { name: 'moamen', email: 'YOUR_EMAIL@example.com', aliases: ['\\u0645\\u0624\\u0645\\u0646', 'maomen', 'momen', \"mo'men\"] },\n    { name: 'Khaled', email: 'khaled@example.com', aliases: ['\\u062e\\u0627\\u0644\\u062f', 'Khalid'] }\n  ]\n};\nconst norm = (s) => String(s || '').toLowerCase().normalize('NFKC').trim();\nfunction lookupEmail(name) {\n  const target = norm(name);\n  if (!target || target === 'unassigned') return null;\n  for (const owner of owners_data.owners || []) {\n    if (norm(owner.name) === target) return owner.email || null;\n    if ((owner.aliases || []).some(alias => norm(alias) === target)) return owner.email || null;\n  }\n  return null;\n}\n\nconst grouped = {};\nfor (const task of all) {\n  const key = task.owner || 'Unassigned';\n  grouped[key] ??= [];\n  grouped[key].push(task);\n}\n\nreturn Object.entries(grouped).map(([owner, tasks]) => {\n  const email = lookupEmail(owner);\n  return { json: {\n    owner,\n    email,\n    has_email: !!email,\n    language: tasks[0].language,\n    meeting_page_id: tasks[0].meeting_page_id,\n    tasks\n  }};\n});"
+      },
+      "id": "500885a5-61b1-4c56-86de-a15ac1422ccb",
+      "name": "Group By Owner",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.has_email }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "51e73a31-e982-4ade-a6d0-d290542bde42",
+      "name": "Has Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build language-aware subject + HTML body for one owner.\nconst item = $input.first().json;\nconst { owner, language, tasks } = item;\n\nfunction esc(s) { return String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }\n\nfunction renderEN() {\n  const list = tasks.map(t => `<li><strong>${esc(t.task)}</strong>${t.deadline ? ` &mdash; due ${esc(t.deadline)}` : ''}</li>`).join('');\n  return {\n    subject: `Your action items from today's meeting`,\n    html: `<p>Hi ${esc(owner)},</p><p>Here are your action items from today's meeting:</p><ul>${list}</ul><p>Tracked in Notion. Reply if anything looks off.</p>`\n  };\n}\n\nfunction renderAR(dialect) {\n  const isEgyptian = dialect === 'arz';\n  const subject = isEgyptian ? '\\u0645\\u0647\\u0627\\u0645\\u0643 \\u0645\\u0646 \\u0627\\u062c\\u062a\\u0645\\u0627\\u0639 \\u0627\\u0644\\u0646\\u0647\\u0627\\u0631\\u062f\\u0629' : '\\u0645\\u0647\\u0627\\u0645\\u0643 \\u0645\\u0646 \\u0627\\u062c\\u062a\\u0645\\u0627\\u0639 \\u0627\\u0644\\u064a\\u0648\\u0645';\n  const greeting = isEgyptian ? `\\u0623\\u0647\\u0644\\u0627 ${esc(owner)},` : `\\u0645\\u0631\\u062d\\u0628\\u0627 ${esc(owner)},`;\n  const intro = isEgyptian ? '\\u062f\\u064a \\u0627\\u0644\\u0645\\u0647\\u0627\\u0645 \\u0628\\u062a\\u0627\\u0639\\u062a\\u0643 \\u0645\\u0646 \\u0627\\u062c\\u062a\\u0645\\u0627\\u0639 \\u0627\\u0644\\u0646\\u0647\\u0627\\u0631\\u062f\\u0629:' : '\\u0647\\u0630\\u0647 \\u0645\\u0647\\u0627\\u0645\\u0643 \\u0645\\u0646 \\u0627\\u062c\\u062a\\u0645\\u0627\\u0639 \\u0627\\u0644\\u064a\\u0648\\u0645:';\n  const dueLabel = isEgyptian ? '\\u0627\\u0644\\u0645\\u0639\\u0627\\u062f' : '\\u0627\\u0644\\u0645\\u0648\\u0639\\u062f \\u0627\\u0644\\u0646\\u0647\\u0627\\u0626\\u064a';\n  const outro = isEgyptian ? '\\u0645\\u062a\\u0627\\u0628\\u0639\\u064a\\u0646 \\u0641\\u064a Notion. \\u0627\\u0628\\u0639\\u062a\\u0644\\u064a \\u0644\\u0648 \\u0641\\u064a \\u062d\\u0627\\u062c\\u0629 \\u0645\\u062d\\u062a\\u0627\\u062c\\u0629 \\u062a\\u0639\\u062f\\u064a\\u0644.' : '\\u0645\\u062a\\u0627\\u0628\\u0639\\u0629 \\u0641\\u064a Notion. \\u0631\\u062f \\u0625\\u0630\\u0627 \\u0643\\u0627\\u0646 \\u0647\\u0646\\u0627\\u0643 \\u0623\\u064a \\u062a\\u0635\\u062d\\u064a\\u062d.';\n  const list = tasks.map(t => `<li><strong>${esc(t.task)}</strong>${t.deadline ? ` &mdash; ${dueLabel} ${esc(t.deadline)}` : ''}</li>`).join('');\n  return { subject, html: `<div dir=\"rtl\" lang=\"ar\"><p>${greeting}</p><p>${intro}</p><ul>${list}</ul><p>${outro}</p></div>` };\n}\n\nlet rendered;\nif (language === 'ar') rendered = renderAR('ar');\nelse if (language === 'arz') rendered = renderAR('arz');\nelse rendered = renderEN();\nreturn [{ json: { ...item, ...rendered } }];"
+      },
+      "id": "67063c24-0b98-404b-8a43-f855e99a2827",
+      "name": "Render Owner Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "f84b1f5f-e623-4f9d-b1d0-d8400e674664",
+      "name": "Send Owner Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1600,
+        -100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail (Meeting Intel Sender)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log unassigned / unmatched owners. Doesn't block the run.\nconst item = $input.first().json;\nconsole.log(`[meeting-pipeline] Skipping email for owner='${item.owner}' (no email mapping). Tasks: ${item.tasks.length}`);\nreturn [{ json: { ...item, skipped: true } }];"
+      },
+      "id": "048ce2ca-26b1-4b11-884b-c30e907312c0",
+      "name": "Log Missing Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      },
+      "id": "456dba4f-dfe3-4e4f-8012-e1aef286850d",
+      "name": "Merge Email Branches",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        2000,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build organizer Telegram message in the source language.\nconst extraction = $('Parse Extraction').first().json.extraction;\nconst owners = $('Group By Owner').all().map(i => i.json);\nconst totalTasks = owners.reduce((n, owner) => n + owner.tasks.length, 0);\nconst sentEmails = owners.filter(owner => owner.has_email).length;\nconst missing = owners.filter(owner => !owner.has_email).map(owner => owner.owner);\nconst lang = extraction.language;\n\nfunction lineEN() {\n  const ownerList = owners.map(owner => `${owner.owner} (${owner.tasks.length})`).join(', ') || 'None';\n  let msg = `*${extraction.meeting_title}*\\n\\n${totalTasks} action items across ${owners.length} owners: ${ownerList}\\nFollow-up emails sent: ${sentEmails}`;\n  if (missing.length) msg += `\\nNo email on file: ${missing.join(', ')}`;\n  return msg;\n}\n\nfunction lineAR(dialect) {\n  const ownerList = owners.map(owner => `${owner.owner} (${owner.tasks.length})`).join('\\u060c ') || '\\u0644\\u0627 \\u064a\\u0648\\u062c\\u062f';\n  const taskLabel = dialect === 'arz' ? '\\u0645\\u0647\\u0645\\u0629 \\u0645\\u0648\\u0632\\u0639\\u0629 \\u0639\\u0644\\u0649' : '\\u0645\\u0647\\u0645\\u0629 \\u0639\\u0628\\u0631';\n  const emailLabel = dialect === 'arz' ? '\\u0625\\u064a\\u0645\\u064a\\u0644\\u0627\\u062a \\u0645\\u062a\\u0628\\u0639\\u0629 \\u0627\\u062a\\u0628\\u0639\\u062a' : '\\u0627\\u0644\\u0631\\u0633\\u0627\\u0626\\u0644 \\u0627\\u0644\\u0645\\u0631\\u0633\\u0644\\u0629';\n  let msg = `*${extraction.meeting_title}*\\n\\n${totalTasks} ${taskLabel} ${owners.length} \\u0623\\u0634\\u062e\\u0627\\u0635: ${ownerList}\\n${emailLabel}: ${sentEmails}`;\n  if (missing.length) msg += `\\n\\u0644\\u0627 \\u064a\\u0648\\u062c\\u062f \\u0628\\u0631\\u064a\\u062f \\u0644\\u0640: ${missing.join('\\u060c ')}`;\n  return msg;\n}\n\nconst text = lang === 'ar' ? lineAR('ar') : lang === 'arz' ? lineAR('arz') : lineEN();\nreturn [{ json: { text, lang, totalTasks, ownersCount: owners.length, sentEmails, missing } }];"
+      },
+      "id": "f9f6853f-c574-40e1-aa81-e02a187e8462",
+      "name": "Build Telegram Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botTELEGRAM_BOT_TOKEN_REDACTED/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { chat_id: '8716832368', text: $json.text, parse_mode: 'Markdown' } }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "e6badc82-2fff-4e12-9093-6b3197bd775c",
+      "name": "Telegram Notify Organizer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2400,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Fathom Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Fathom Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Fathom Webhook": {
+      "main": [
+        [
+          {
+            "node": "Fetch Fathom Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Fathom Transcript": {
+      "main": [
+        [
+          {
+            "node": "Prepare Fathom Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Fathom Transcript": {
+      "main": [
+        [
+          {
+            "node": "OpenRouter Extract",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Extract": {
+      "main": [
+        [
+          {
+            "node": "Parse Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Extraction": {
+      "main": [
+        [
+          {
+            "node": "Validate Notion Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Notion Config": {
+      "main": [
+        [
+          {
+            "node": "Notion Create Meeting Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notion Create Meeting Page": {
+      "main": [
+        [
+          {
+            "node": "Explode Action Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explode Action Items": {
+      "main": [
+        [
+          {
+            "node": "Notion Create Action Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notion Create Action Row": {
+      "main": [
+        [
+          {
+            "node": "Group By Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group By Owner": {
+      "main": [
+        [
+          {
+            "node": "Has Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Email?": {
+      "main": [
+        [
+          {
+            "node": "Render Owner Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Missing Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render Owner Email": {
+      "main": [
+        [
+          {
+            "node": "Send Owner Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Owner Email": {
+      "main": [
+        [
+          {
+            "node": "Merge Email Branches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Missing Email": {
+      "main": [
+        [
+          {
+            "node": "Merge Email Branches",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Email Branches": {
+      "main": [
+        [
+          {
+            "node": "Build Telegram Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Telegram Message": {
+      "main": [
+        [
+          {
+            "node": "Telegram Notify Organizer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "id": "03-fathom-webhook-pipeline",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Fathom new meeting content webhook -> verify signature -> fetch transcript -> OpenRouter extraction -> Notion pages/actions -> Gmail -> Telegram."
+  },
+  "tags": [
+    {
+      "name": "ai-meeting-intelligence"
+    },
+    {
+      "name": "fathom"
+    }
+  ]
+}

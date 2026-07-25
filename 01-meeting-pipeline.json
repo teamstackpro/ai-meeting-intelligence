@@ -1,0 +1,779 @@
+{
+  "name": "01 Meeting Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "triggerOn": "specificFolder",
+        "folderToWatch": "YOUR_GOOGLE_DRIVE_FOLDER_ID",
+        "event": "fileCreated",
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-111111111101",
+      "name": "Drive Trigger",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1600,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "name": "Google Drive (Meeting Intel)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-111111111102",
+      "name": "Download File",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        -1400,
+        0
+      ],
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "name": "Google Drive (Meeting Intel)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Detect file type and route. Output one of: { kind: 'audio' | 'text', extension, sizeBytes }\nconst items = $input.all();\nconst out = [];\nfor (const item of items) {\n  const name = (item.json.name || '').toLowerCase();\n  const ext = name.includes('.') ? name.split('.').pop() : '';\n  const sizeBytes = Number(item.json.size || 0);\n  const audioExts = ['mp3', 'm4a', 'wav', 'webm', 'mp4', 'mpeg', 'mpga', 'ogg', 'flac'];\n  const textExts  = ['txt', 'md', 'vtt', 'srt'];\n  let kind;\n  if (audioExts.includes(ext))      kind = 'audio';\n  else if (textExts.includes(ext))  kind = 'text';\n  else                              kind = 'unsupported';\n\n  // Groq Whisper limit is 25 MB. Bail early with a clear error.\n  if (kind === 'audio' && sizeBytes > 25 * 1024 * 1024) {\n    throw new Error(`Audio file ${item.json.name} is ${(sizeBytes/1024/1024).toFixed(1)} MB, exceeds Groq Whisper 25 MB limit. Split or compress.`);\n  }\n  if (kind === 'unsupported') {\n    throw new Error(`Unsupported file extension: .${ext} (${item.json.name}). Supported: audio (${audioExts.join(', ')}), text (${textExts.join(', ')}). Convert .doc/.docx/.pdf to .txt first.`);\n  }\n\n  out.push({ json: { ...item.json, kind, extension: ext, sizeBytes }, binary: item.binary });\n}\nreturn out;"
+      },
+      "id": "11111111-1111-1111-1111-111111111103",
+      "name": "Classify File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "audio",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "audio"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.kind }}",
+                    "rightValue": "text",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "text"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-111111111104",
+      "name": "Switch File Type",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -1000,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/audio/transcriptions",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            },
+            {
+              "name": "model",
+              "value": "whisper-large-v3"
+            },
+            {
+              "name": "response_format",
+              "value": "verbose_json"
+            },
+            {
+              "name": "temperature",
+              "value": "0"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 300000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer GROQ_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            }
+          ]
+        }
+      },
+      "id": "11111111-1111-1111-1111-111111111105",
+      "name": "Groq Whisper",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -800,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "transcript",
+              "type": "string",
+              "value": "={{ $json.text }}"
+            },
+            {
+              "id": "a2",
+              "name": "source_language",
+              "type": "string",
+              "value": "={{ $json.language || '' }}"
+            },
+            {
+              "id": "a3",
+              "name": "meeting_date",
+              "type": "string",
+              "value": "={{ $now.toISO().slice(0, 10) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-111111111106",
+      "name": "Normalize Audio",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -600,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize text files: read binary via n8n helper, set transcript and meeting_date.\n// MUST use this.helpers.getBinaryDataBuffer() — manual base64 decode fails when\n// n8n stores binary on filesystem (default mode). Also handles UTF-16 encoded files.\nconst items = $input.all();\nconst results = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  let transcript = '';\n\n  try {\n    // Priority 1: JSON text field (e.g. from a previous node that already parsed)\n    if (item.json && item.json.text) {\n      transcript = String(item.json.text);\n    }\n    // Priority 2: Binary data from Google Drive download (the normal path)\n    else if (item.binary && item.binary.data) {\n      const buffer = await this.helpers.getBinaryDataBuffer(i, 'data');\n\n      // Detect encoding: check for UTF-16 BOM or try UTF-8\n      if (buffer.length >= 2 && buffer[0] === 0xFF && buffer[1] === 0xFE) {\n        // UTF-16 LE BOM\n        transcript = buffer.toString('utf16le').replace(/^\\uFEFF/, '');\n      } else if (buffer.length >= 2 && buffer[0] === 0xFE && buffer[1] === 0xFF) {\n        // UTF-16 BE BOM — swap bytes then read as utf16le\n        for (let b = 0; b < buffer.length - 1; b += 2) {\n          const tmp = buffer[b];\n          buffer[b] = buffer[b + 1];\n          buffer[b + 1] = tmp;\n        }\n        transcript = buffer.toString('utf16le').replace(/^\\uFEFF/, '');\n      } else {\n        // UTF-8 (with or without BOM)\n        transcript = buffer.toString('utf8').replace(/^\\uFEFF/, '');\n      }\n    }\n    // Priority 3: JSON content field (fallback)\n    else if (item.json && item.json.content) {\n      transcript = String(item.json.content);\n    }\n  } catch (e) {\n    throw new Error('Failed to read text file: ' + e.message + '. File: ' + (item.json?.name || 'unknown'));\n  }\n\n  // Unicode NFKC normalize (critical for Arabic text consistency).\n  transcript = String(transcript || '').normalize('NFKC');\n\n  // Strip VTT/SRT caption timing lines.\n  transcript = transcript.replace(/(^\\d+\\n)?\\d{2}:\\d{2}:\\d{2}[\\.,\\d]* --> .*\\n?/gm, '').trim();\n\n  // Bail on empty transcript to avoid wasting an API call.\n  if (!transcript) {\n    throw new Error('Text file is empty or contains only caption timing. File: ' + (item.json?.name || 'unknown'));\n  }\n\n  const result = {\n    transcript,\n    source_language: String(item.json?.language || '').slice(0, 20),\n    meeting_date: new Date().toISOString().slice(0, 10)\n  };\n\n  if (item.json && item.json.name) result.originalFileName = item.json.name;\n  results.push({ json: result });\n}\n\nreturn results;"
+      },
+      "id": "11111111-1111-1111-1111-111111111107",
+      "name": "Normalize Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -600,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer OPENROUTER_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "HTTP-Referer",
+              "value": "http://localhost:5678/meeting-intel"
+            },
+            {
+              "name": "X-Title",
+              "value": "AI Meeting Intelligence"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { model: \"openai/gpt-4o-mini\", messages: [{ role: \"system\", content: \"# Meeting Extraction Prompt - v2\\n\\nYou are a meeting analyst. Extract structured information from meeting transcripts.\\n\\nThe transcript may be English, Modern Standard Arabic, Egyptian colloquial Arabic, or mixed. Detect the dominant language and write all human-readable output in that same language. Do not translate names. Preserve names exactly as spoken or written in the transcript.\\n\\nYou will receive the meeting date in the user message. Use it as the anchor for relative deadline resolution.\\n\\nReturn exactly one valid JSON object. No markdown, no code fences, no commentary.\\n\\nSchema:\\n\\n{\\n  \\\"language\\\": \\\"en\\\" | \\\"ar\\\" | \\\"arz\\\",\\n  \\\"meeting_title\\\": string,\\n  \\\"date\\\": string,\\n  \\\"summary\\\": string,\\n  \\\"decisions\\\": [string],\\n  \\\"open_questions\\\": [string],\\n  \\\"action_items\\\": [\\n    {\\n      \\\"task\\\": string,\\n      \\\"owner\\\": string,\\n      \\\"deadline\\\": string | null\\n    }\\n  ]\\n}\\n\\nRules:\\n\\n- `language`: `en` for English, `ar` for Modern Standard Arabic, `arz` for Egyptian colloquial Arabic. Pick the dominant language if mixed.\\n- `meeting_title`: 4 to 8 words, descriptive, in the transcript language.\\n- `date`: copy the meeting date from the user message in YYYY-MM-DD format.\\n- `summary`: 5 to 8 specific sentences covering context, participants, main topics, blockers or risks, and outcome. Do not repeat action items verbatim.\\n- `decisions`: only explicit decisions agreed by the group. Empty array if none.\\n- `open_questions`: unresolved or deferred questions. Empty array if none.\\n- `action_items`: clear commitments only. One action per item. Empty array if none.\\n- `owner`: person\\u0027s name exactly as spoken/written. If unclear, use \\\"Unassigned\\\".\\n- `deadline`: ISO date when explicitly stated or clearly relative to the meeting date. If no deadline is stated, use null.\\n- Resolve \\\"tomorrow\\\", \\\"by Friday\\\", \\\"next Monday\\\", \\\"end of week\\\", and equivalent Arabic phrases against the meeting date. Treat \\\"end of week\\\" as the upcoming Saturday and \\\"next week\\\" as Monday of the next ISO week.\\n- All strings must be valid JSON strings. Escape quotes. No trailing commas.\\n\" }, { role: \"user\", content: \"Meeting date: \" + $json.meeting_date + \"\\n\\nTranscript:\\n\" + $json.transcript }], response_format: { type: \"json_object\" }, max_tokens: 1600, temperature: 0.1 } }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "11111111-1111-1111-1111-111111111108",
+      "name": "OpenRouter Extract",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse and validate extraction JSON from OpenRouter.\nconst out = [];\nfor (const item of $input.all()) {\n  const raw = item.json?.choices?.[0]?.message?.content;\n  if (!raw) throw new Error('OpenRouter returned no message content. Check the OpenRouter node output and API key.');\n  const cleaned = String(raw).trim().replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();\n  let parsed;\n  try { parsed = JSON.parse(cleaned); }\n  catch (e) {\n    const match = cleaned.match(/\\{[\\s\\S]*\\}/);\n    if (!match) throw new Error('Extraction is not valid JSON: ' + e.message + '\\nRaw: ' + cleaned.slice(0, 800));\n    parsed = JSON.parse(match[0]);\n  }\n  for (const k of ['language', 'meeting_title', 'date', 'summary', 'decisions', 'action_items']) {\n    if (!(k in parsed)) throw new Error('Missing required key in extraction: ' + k);\n  }\n  if (!Array.isArray(parsed.decisions)) parsed.decisions = [];\n  if (!Array.isArray(parsed.open_questions)) parsed.open_questions = [];\n  if (!Array.isArray(parsed.action_items)) parsed.action_items = [];\n  parsed.language = ['en', 'ar', 'arz'].includes(parsed.language) ? parsed.language : 'en';\n  parsed.meeting_title = String(parsed.meeting_title || 'Untitled Meeting').slice(0, 200);\n  parsed.date = String(parsed.date || new Date().toISOString().slice(0, 10));\n  parsed.summary = String(parsed.summary || 'No summary returned.').slice(0, 1900);\n  parsed.decisions = parsed.decisions.map(String).filter(Boolean);\n  parsed.open_questions = parsed.open_questions.map(String).filter(Boolean);\n  parsed.action_items = parsed.action_items.map(a => ({\n    task: String(a?.task || '').trim(),\n    owner: String(a?.owner || 'Unassigned').trim() || 'Unassigned',\n    deadline: a?.deadline || null,\n  })).filter(a => a.task);\n  out.push({ json: { ...item.json, extraction: parsed } });\n}\nreturn out;"
+      },
+      "id": "11111111-1111-1111-1111-111111111109",
+      "name": "Parse Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Replace these placeholders with IDs from your own Notion workspace.\nconst notion_summary_database_id = 'YOUR_NOTION_SUMMARY_DATABASE_ID';\nconst notion_summary_data_source_id = 'YOUR_NOTION_SUMMARY_DATA_SOURCE_ID';\nconst notion_actions_database_id = 'YOUR_NOTION_ACTIONS_DATABASE_ID';\nconst notion_actions_data_source_id = 'YOUR_NOTION_ACTIONS_DATA_SOURCE_ID';\nreturn $input.all().map(item => ({\n  json: {\n    ...item.json,\n    notion_summary_database_id,\n    notion_summary_data_source_id,\n    notion_actions_database_id,\n    notion_actions_data_source_id\n  },\n  binary: item.binary\n}));"
+      },
+      "id": "11111111-1111-1111-1111-11111111119a",
+      "name": "Validate Notion Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -20,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/pages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { parent: { database_id: $json.notion_summary_database_id }, properties: { Name: { title: [{ text: { content: $json.extraction.meeting_title } }] }, Date: { date: { start: $json.extraction.date } }, Language: { rich_text: [{ text: { content: $json.extraction.language } }] }, Summary: { rich_text: [{ text: { content: ($json.extraction.summary || '').slice(0, 2000) } }] }, Decisions: { rich_text: [{ text: { content: (($json.extraction.decisions || []).map(d => '- ' + d).join('\\n') || 'None').slice(0, 2000) } }] }, 'Open Questions': { rich_text: [{ text: { content: (($json.extraction.open_questions || []).map(q => '- ' + q).join('\\n') || 'None').slice(0, 2000) } }] } } } }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "11111111-1111-1111-1111-11111111110a",
+      "name": "Notion Create Meeting Page",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Explode action_items into one item per task, attaching the meeting page id and language.\nconst out = [];\nconst cfg = $('Validate Notion Config').first().json;\nconst extraction = $('Parse Extraction').first().json.extraction;\nconst meetingPage = $input.first().json;\nconst meetingPageId = meetingPage.id;\nif (!meetingPageId) throw new Error('Notion meeting page was not created or did not return an id. Check Notion Create Meeting Page output.');\nfor (const a of (extraction.action_items || [])) {\n  out.push({ json: {\n    task: a.task,\n    owner: a.owner || 'Unassigned',\n    deadline: a.deadline || null,\n    meeting_page_id: meetingPageId,\n    language: extraction.language,\n    notion_actions_data_source_id: cfg.notion_actions_data_source_id\n  }});\n}\nif (out.length === 0) {\n  console.log('[meeting-pipeline] No action items extracted; skipping action-row creation and downstream emails. Meeting summary page was created.');\n}\nreturn out;"
+      },
+      "id": "11111111-1111-1111-1111-11111111110b",
+      "name": "Explode Action Items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.notion.com/v1/pages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer NOTION_API_KEY_REDACTED_USE_N8N_CREDENTIAL"
+            },
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { parent: { database_id: $json.notion_actions_database_id }, properties: { Task: { title: [{ text: { content: $json.task } }] }, Owner: { rich_text: [{ text: { content: $json.owner } }] }, Deadline: { date: $json.deadline ? { start: $json.deadline } : null }, Status: { select: { name: 'Not Started' } }, 'Meeting Summary': { relation: [{ id: $json.meeting_page_id }] }, Reminded: { checkbox: false } } } }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "11111111-1111-1111-1111-11111111110c",
+      "name": "Notion Create Action Row",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group action items by owner and look up email from the hardcoded owners table.\nconst all = $('Explode Action Items').all().map(i => i.json);\nif (all.length === 0) return [];\n\nconst owners_data = {\n  owners: [\n    { name: 'Sara', email: 'sara@example.com', aliases: ['سارة', 'Sarah'] },\n    { name: 'moamen', email: 'YOUR_EMAIL@example.com', aliases: ['مؤمن', 'maomen', 'momen', \"mo'men\"] },\n    { name: 'Khaled', email: 'khaled@example.com', aliases: ['خالد', 'Khalid'] }\n  ]\n};\nconst norm = (s) => String(s || '').toLowerCase().normalize('NFKC').trim();\nfunction lookupEmail(name) {\n  const target = norm(name);\n  if (!target || target === 'unassigned') return null;\n  for (const owner of owners_data.owners || []) {\n    if (norm(owner.name) === target) return owner.email || null;\n    if ((owner.aliases || []).some(alias => norm(alias) === target)) return owner.email || null;\n  }\n  return null;\n}\n\nconst grouped = {};\nfor (const task of all) {\n  const key = task.owner || 'Unassigned';\n  grouped[key] ??= [];\n  grouped[key].push(task);\n}\n\nreturn Object.entries(grouped).map(([owner, tasks]) => {\n  const email = lookupEmail(owner);\n  return { json: {\n    owner,\n    email,\n    has_email: !!email,\n    language: tasks[0].language,\n    meeting_page_id: tasks[0].meeting_page_id,\n    tasks\n  }};\n});"
+      },
+      "id": "11111111-1111-1111-1111-11111111110d",
+      "name": "Group By Owner",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.has_email }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-11111111110e",
+      "name": "Has Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build language-aware subject + HTML body for one owner.\nconst item = $input.first().json;\nconst { owner, language, tasks } = item;\n\nfunction esc(s) { return String(s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }\n\nfunction renderEN() {\n  const list = tasks.map(t => `<li><strong>${esc(t.task)}</strong>${t.deadline ? ` &mdash; due ${esc(t.deadline)}` : ''}</li>`).join('');\n  return {\n    subject: \"Your action items from today's meeting\",\n    html: `<p>Hi ${esc(owner)},</p><p>Here are your action items from today's meeting:</p><ul>${list}</ul><p>Tracked in Notion. Reply if anything looks off.</p>`\n  };\n}\n\nfunction renderAR(dialect) {\n  const isEgyptian = dialect === 'arz';\n  const subject = isEgyptian ? 'مهامك من اجتماع النهاردة' : 'مهامك من اجتماع اليوم';\n  const greeting = isEgyptian ? `أهلا ${esc(owner)},` : `مرحبا ${esc(owner)},`;\n  const intro = isEgyptian ? 'دي المهام بتاعتك من اجتماع النهاردة:' : 'هذه مهامك من اجتماع اليوم:';\n  const dueLabel = isEgyptian ? 'المعاد' : 'الموعد النهائي';\n  const outro = isEgyptian ? 'متابعين في Notion. ابعتلي لو في حاجة محتاجة تعديل.' : 'متابعة في Notion. رد إذا كان هناك أي تصحيح.';\n  const list = tasks.map(t => `<li><strong>${esc(t.task)}</strong>${t.deadline ? ` &mdash; ${dueLabel} ${esc(t.deadline)}` : ''}</li>`).join('');\n  return { subject, html: `<div dir=\"rtl\" lang=\"ar\"><p>${greeting}</p><p>${intro}</p><ul>${list}</ul><p>${outro}</p></div>` };\n}\n\nlet rendered;\nif (language === 'ar') rendered = renderAR('ar');\nelse if (language === 'arz') rendered = renderAR('arz');\nelse rendered = renderEN();\nreturn [{ json: { ...item, ...rendered } }];"
+      },
+      "id": "11111111-1111-1111-1111-11111111110f",
+      "name": "Render Owner Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-111111111110",
+      "name": "Send Owner Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1200,
+        -100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "name": "Gmail (Meeting Intel Sender)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log unassigned / unmatched owners. Doesn't block the run.\nconst item = $input.first().json;\nconsole.log(`[meeting-pipeline] Skipping email for owner='${item.owner}' (no email mapping). Tasks: ${item.tasks.length}`);\nreturn [{ json: { ...item, skipped: true } }];"
+      },
+      "id": "11111111-1111-1111-1111-111111111111",
+      "name": "Log Missing Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "options": {}
+      },
+      "id": "11111111-1111-1111-1111-111111111112",
+      "name": "Merge Email Branches",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        1400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build organizer Telegram message in the source language.\nconst extraction = $('Parse Extraction').first().json.extraction;\nconst owners = $('Group By Owner').all().map(i => i.json);\nconst totalTasks = owners.reduce((n, owner) => n + owner.tasks.length, 0);\nconst sentEmails = owners.filter(owner => owner.has_email).length;\nconst missing = owners.filter(owner => !owner.has_email).map(owner => owner.owner);\nconst lang = extraction.language;\n\nfunction lineEN() {\n  const ownerList = owners.map(owner => `${owner.owner} (${owner.tasks.length})`).join(', ') || 'None';\n  let msg = `*${extraction.meeting_title}*\\n\\n${totalTasks} action items across ${owners.length} owners: ${ownerList}\\nFollow-up emails sent: ${sentEmails}`;\n  if (missing.length) msg += `\\nNo email on file: ${missing.join(', ')}`;\n  return msg;\n}\n\nfunction lineAR(dialect) {\n  const ownerList = owners.map(owner => `${owner.owner} (${owner.tasks.length})`).join('، ') || 'لا يوجد';\n  const taskLabel = dialect === 'arz' ? 'مهمة موزعة على' : 'مهمة عبر';\n  const emailLabel = dialect === 'arz' ? 'إيميلات متبعة اتبعت' : 'الرسائل المرسلة';\n  let msg = `*${extraction.meeting_title}*\\n\\n${totalTasks} ${taskLabel} ${owners.length} أشخاص: ${ownerList}\\n${emailLabel}: ${sentEmails}`;\n  if (missing.length) msg += `\\nلا يوجد بريد لـ: ${missing.join('، ')}`;\n  return msg;\n}\n\nconst text = lang === 'ar' ? lineAR('ar') : lang === 'arz' ? lineAR('arz') : lineEN();\nreturn [{ json: { text, lang, totalTasks, ownersCount: owners.length, sentEmails, missing } }];"
+      },
+      "id": "11111111-1111-1111-1111-111111111113",
+      "name": "Build Telegram Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botTELEGRAM_BOT_TOKEN_REDACTED/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { chat_id: '8716832368', text: $json.text, parse_mode: 'Markdown' } }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "11111111-1111-1111-1111-111111111114",
+      "name": "Telegram Notify Organizer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1800,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Drive Trigger": {
+      "main": [
+        [
+          {
+            "node": "Download File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download File": {
+      "main": [
+        [
+          {
+            "node": "Classify File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify File": {
+      "main": [
+        [
+          {
+            "node": "Switch File Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch File Type": {
+      "main": [
+        [
+          {
+            "node": "Groq Whisper",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Normalize Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Whisper": {
+      "main": [
+        [
+          {
+            "node": "Normalize Audio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Audio": {
+      "main": [
+        [
+          {
+            "node": "OpenRouter Extract",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Text": {
+      "main": [
+        [
+          {
+            "node": "OpenRouter Extract",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Extract": {
+      "main": [
+        [
+          {
+            "node": "Parse Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Extraction": {
+      "main": [
+        [
+          {
+            "node": "Validate Notion Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Notion Config": {
+      "main": [
+        [
+          {
+            "node": "Notion Create Meeting Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notion Create Meeting Page": {
+      "main": [
+        [
+          {
+            "node": "Explode Action Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Explode Action Items": {
+      "main": [
+        [
+          {
+            "node": "Notion Create Action Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notion Create Action Row": {
+      "main": [
+        [
+          {
+            "node": "Group By Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group By Owner": {
+      "main": [
+        [
+          {
+            "node": "Has Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Email?": {
+      "main": [
+        [
+          {
+            "node": "Render Owner Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Missing Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render Owner Email": {
+      "main": [
+        [
+          {
+            "node": "Send Owner Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Owner Email": {
+      "main": [
+        [
+          {
+            "node": "Merge Email Branches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Missing Email": {
+      "main": [
+        [
+          {
+            "node": "Merge Email Branches",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Email Branches": {
+      "main": [
+        [
+          {
+            "node": "Build Telegram Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Telegram Message": {
+      "main": [
+        [
+          {
+            "node": "Telegram Notify Organizer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  },
+  "id": "01-meeting-pipeline",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Drive folder watch -> Groq Whisper (audio) or text passthrough -> OpenRouter GPT-4o-mini extraction -> Notion meeting page + per-action rows -> per-owner Gmail follow-up -> Telegram organizer notification. Multilingual (EN / AR / Egyptian)."
+  },
+  "tags": [
+    {
+      "name": "ai-meeting-intelligence"
+    },
+    {
+      "name": "v1"
+    }
+  ]
+}
